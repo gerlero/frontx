@@ -10,16 +10,20 @@ physics residual defined via a diffusivity-like callable ``D``.
 """
 
 from collections.abc import Callable
-from typing import cast, override
+from typing import Literal, cast, override
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from jax.flatten_util import ravel_pytree
+from numpy.polynomial.legendre import leggauss, legvander
 
 from ._boltzmann import AbstractSolution, boltzmannmethod
 from ._util import vmap
+
+__all__ = ["Solution", "fit"]
 
 
 class _PINN(eqx.Module):
@@ -96,6 +100,175 @@ class _PINN(eqx.Module):
         )
 
         return jnp.nanmean(residuals**2) + self(1.0) ** 2 + jax.grad(self)(1.0) ** 2
+
+
+def _train_collocation(
+    net: _PINN,
+    data_loss: Callable[[_PINN], jax.Array],
+    optim: optax.GradientTransformation,
+    *,
+    i: float | jax.Array,
+    b: float | jax.Array,
+    oi: float | jax.Array,
+    max_steps: int | jax.Array,
+) -> _PINN:
+    initial_data_loss = data_loss(net)
+    trainable_net, static_net = eqx.partition(net, eqx.is_array)
+    opt_state = optim.init(trainable_net)
+
+    def loss(
+        trainable_net: _PINN,
+        *,
+        step: int | jax.Array,
+        residual_cutoff: float | jax.Array = jnp.inf,
+    ) -> jax.Array:
+        net = eqx.combine(trainable_net, static_net)
+
+        physics_loss = net.physics_loss(
+            i=i, b=b, oi=oi, residual_cutoff=residual_cutoff
+        )
+
+        lambda_ = initial_data_loss * 10 ** (-2 + step / 100_000)
+
+        return data_loss(net) + lambda_ * physics_loss
+
+    def train_step(
+        trainable_net: _PINN,
+        opt_state: optax.OptState,
+        step: int | jax.Array,
+        physics_loss: float | jax.Array,
+        residual_cutoff: float | jax.Array,
+    ) -> tuple[_PINN, optax.OptState, int | jax.Array, jax.Array, jax.Array]:
+        net = eqx.combine(trainable_net, static_net)
+
+        residuals = net.physics_residuals(i=i, b=b, oi=oi)
+        spike_score = (
+            jnp.max(jnp.abs(residuals)) - jnp.percentile(jnp.abs(residuals), 99)
+        ) / (jnp.median(jnp.abs(jnp.abs(residuals) - jnp.median(jnp.abs(residuals)))))
+        residual_cutoff = jax.lax.select(
+            (step >= 50_000) & (residual_cutoff == jnp.inf) & (spike_score > 200),
+            jnp.mean(jnp.abs(residuals)),
+            residual_cutoff,
+        )
+
+        physics_loss = net.physics_loss(
+            i=i, b=b, oi=oi, residual_cutoff=residual_cutoff
+        )
+
+        grads = jax.grad(loss)(
+            trainable_net,
+            step=step,
+            residual_cutoff=residual_cutoff,
+        )
+
+        updates, opt_state = optim.update(grads, opt_state)
+
+        trainable_net = eqx.apply_updates(trainable_net, updates)
+
+        return trainable_net, opt_state, step + 1, physics_loss, residual_cutoff
+
+    physics_loss_target = 1e-5
+
+    trainable_net, opt_state, _, physics_loss, _ = jax.lax.while_loop(
+        lambda val: (val[2] <= max_steps) & (val[3] > physics_loss_target),
+        lambda val: train_step(*val),
+        (
+            trainable_net,
+            opt_state,
+            0,
+            jnp.inf,
+            jnp.inf,
+        ),
+    )
+
+    trainable_net = eqx.error_if(
+        trainable_net,
+        physics_loss > physics_loss_target,
+        "Physics loss did not converge",
+    )
+
+    return eqx.combine(trainable_net, static_net)
+
+
+class _Quadrature(eqx.Module):
+    """Integrate Legendre bubbles P[k+1] - P[k-1] on uniform elements.
+
+    Each bubble has reference derivative (2k + 1) P[k]. Mapping that
+    derivative to the element cancels the Jacobian of the quadrature weights.
+    """
+
+    x: jax.Array
+    weighted_tests: jax.Array
+    weighted_derivatives: jax.Array
+
+    def __init__(self, *, order: int, elements: int = 40, modes: int = 6) -> None:
+        nodes, weights = leggauss(order)
+        polys = legvander(nodes, modes + 1)
+        self.x = jnp.asarray(
+            (np.arange(elements)[:, None] + (nodes + 1) / 2) / elements
+        )
+        self.weighted_tests = jnp.asarray(
+            weights[:, None] * (polys[:, 2:] - polys[:, :-2]) / (2 * elements)
+        )
+        self.weighted_derivatives = jnp.asarray(
+            weights[:, None] * polys[:, 1:-1] * (2 * np.arange(1, modes + 1) + 1)
+        )
+
+    def residuals(self, profile, D, *, i, b, oi) -> jax.Array:
+        u, du = jax.vmap(jax.value_and_grad(profile))(self.x.ravel())
+        flux = jax.vmap(D)(i + (b - i) * u) * du / oi**2
+        return (
+            flux.reshape(self.x.shape) @ self.weighted_derivatives
+            - (self.x * du.reshape(self.x.shape) / 2) @ self.weighted_tests
+        )
+
+
+def _train_hp_vpinn(
+    net: _PINN,
+    data_loss: Callable[[_PINN], jax.Array],
+    optim: optax.GradientTransformation,
+    *,
+    i: float | jax.Array,
+    b: float | jax.Array,
+    oi: float | jax.Array,
+    max_steps: int | jax.Array,
+) -> _PINN:
+    """https://github.com/btourn/hpvpinn-capillarity"""
+    params, static = eqx.partition(net, eqx.is_array)
+    grid = _Quadrature(order=24)
+    initial_weight = 0.01 * data_loss(net)
+
+    def physics_loss(params, grid):
+        model = eqx.combine(params, static)
+        residuals = grid.residuals(model, model.D, i=i, b=b, oi=oi)
+        end, slope = jax.value_and_grad(model)(1.0)
+        return jnp.mean(residuals**2) + 10 * (end**2 + slope**2)
+
+    def step(k, state):
+        params, opt_state, weight = state
+        data_grads = jax.grad(lambda p: data_loss(eqx.combine(p, static)))(params)
+        physics_grads = jax.grad(physics_loss)(params, grid)
+        target = jnp.max(jnp.abs(ravel_pytree(data_grads)[0])) / (
+            jnp.mean(jnp.abs(ravel_pytree(physics_grads)[0])) + 1e-8
+        )
+        weight = 0.9 * weight + 0.1 * jnp.clip(target, 1e-6, 1e9)
+        blend = jnp.minimum(k / 20_000, 1)
+        scheduled = initial_weight * 10 ** (jnp.minimum(k, 20_000) / 100_000)
+        physics_weight = (1 - blend) * scheduled + blend * weight
+        grads = jax.tree.map(
+            lambda d, p: d + physics_weight * p, data_grads, physics_grads
+        )
+        updates, opt_state = optim.update(grads, opt_state)
+        return eqx.apply_updates(params, updates), opt_state, weight
+
+    params, _, _ = jax.lax.fori_loop(
+        0, max_steps, step, (params, optim.init(params), initial_weight)
+    )
+    loss = physics_loss(params, _Quadrature(order=40))
+    params = eqx.error_if(
+        params, ~(loss <= 1e-5), "Held-out hp-VPINN physics loss did not converge"
+    )
+    return eqx.combine(params, static)
 
 
 class Solution(AbstractSolution):
@@ -227,14 +400,15 @@ def fit(
     b: float | jax.Array,
     oi: float | jax.Array | None = None,
     max_steps: int | jax.Array = 300_000,
+    method: Literal["collocation", "hp-vpinn"] = "collocation",
 ) -> Solution:
     """Train a PINN against data and physics, returning a callable solution.
 
     This routine fits a physics-informed neural network using paired data
-    ``(o, theta)`` and a physics residual weighted by an annealed coefficient.
+    ``(o, theta)`` and a weighted physics residual.
     Inputs are normalized by ``oi`` and outputs are scaled to ``[i, b]``.
-    Training stops early when the physics loss target is reached or when
-    ``max_steps`` is exceeded.
+    Collocation stops when its physics loss reaches the target. The hp-VPINN
+    runs for ``max_steps`` and checks its final loss at a higher quadrature order.
 
     Args:
         D: Diffusivity-like callable used in the physics residual.
@@ -246,15 +420,24 @@ def fit(
         b: Upper bound (saturation) of the response range.
         oi: Optional input scale. If ``None``, it defaults to ``1.05 * o[-1]``.
         max_steps: Maximum number of optimization steps.
+        method: Use ``"collocation"`` for a pointwise residual or ``"hp-vpinn"``
+            for an elementwise weak residual with gradient balancing.
 
     Returns:
         A :class:`Solution` object wrapping the trained network.
 
     Raises:
-        RuntimeError: If the physics loss fails to converge to the target
-            threshold before ``max_steps`` (raised by ``eqx.error_if``).
+        ValueError: If the method is unknown.
+        RuntimeError: If the physics loss misses the method's convergence target.
         AssertionError: If internal normalization parameters are missing.
     """
+    if method == "collocation":
+        train = _train_collocation
+    elif method == "hp-vpinn":
+        train = _train_hp_vpinn
+    else:
+        raise ValueError(f"Unknown neural fit method {method!r}")
+
     if oi is None:
         oi = o[-1] * 1.05
 
@@ -266,93 +449,12 @@ def fit(
     y_data = (theta - i) / (b - i)
     y_sigma = sigma / (b - i) if sigma is not None else 1
 
-    initial_data_loss = net.data_loss(x_data, y_data, y_sigma=y_sigma)  # ty: ignore[invalid-argument-type]
-
-    trainable_net, static_net = eqx.partition(net, eqx.is_array)
-
     optim = optax.adam(
         learning_rate=optax.exponential_decay(1e-3, 100_000, 0.1, end_value=1e-4)
     )
-    opt_state = optim.init(trainable_net)
 
-    def loss(
-        trainable_net: _PINN,
-        *,
-        step: int | jax.Array,
-        residual_cutoff: float | jax.Array = jnp.inf,
-    ) -> jax.Array:
-        net = eqx.combine(trainable_net, static_net)
+    def data_loss(model: _PINN) -> jax.Array:
+        return model.data_loss(x_data, y_data, y_sigma=y_sigma)  # ty: ignore[invalid-argument-type]
 
-        assert oi is not None
-        physics_loss = net.physics_loss(
-            i=i, b=b, oi=oi, residual_cutoff=residual_cutoff
-        )
-
-        data_loss = net.data_loss(x_data, y_data, y_sigma=y_sigma)  # ty: ignore[invalid-argument-type]
-
-        lambda_ = initial_data_loss * 10 ** (-2 + step / 100_000)
-
-        return data_loss + lambda_ * physics_loss
-
-    def train_step(
-        trainable_net: _PINN,
-        opt_state: optax.OptState,
-        step: int | jax.Array,
-        physics_loss: float | jax.Array,
-        residual_cutoff: float | jax.Array,
-    ) -> tuple[_PINN, optax.OptState, int | jax.Array, jax.Array, jax.Array]:
-        net = eqx.combine(trainable_net, static_net)
-
-        assert oi is not None
-        residuals = net.physics_residuals(i=i, b=b, oi=oi)
-        spike_score = (
-            jnp.max(jnp.abs(residuals)) - jnp.percentile(jnp.abs(residuals), 99)
-        ) / (jnp.median(jnp.abs(jnp.abs(residuals) - jnp.median(jnp.abs(residuals)))))
-        residual_cutoff = jax.lax.select(
-            (step >= 50_000) & (residual_cutoff == jnp.inf) & (spike_score > 200),
-            jnp.mean(jnp.abs(residuals)),
-            residual_cutoff,
-        )
-
-        physics_loss = net.physics_loss(
-            i=i, b=b, oi=oi, residual_cutoff=residual_cutoff
-        )
-
-        grads = jax.grad(loss)(
-            trainable_net,
-            step=step,
-            residual_cutoff=residual_cutoff,
-        )
-
-        updates, opt_state = optim.update(grads, opt_state)
-
-        trainable_net = eqx.apply_updates(trainable_net, updates)
-
-        return trainable_net, opt_state, step + 1, physics_loss, residual_cutoff
-
-    physics_loss_target = 1e-5
-
-    trainable_net, opt_state, _, physics_loss, _ = jax.lax.while_loop(
-        lambda val: (val[2] <= max_steps) & (val[3] > physics_loss_target),
-        lambda val: train_step(*val),
-        (
-            trainable_net,
-            opt_state,
-            0,
-            jnp.inf,
-            jnp.inf,
-        ),
-    )
-
-    trainable_net = eqx.error_if(
-        trainable_net,
-        physics_loss > physics_loss_target,
-        "Physics loss did not converge",
-    )
-
-    return Solution(
-        net=eqx.combine(trainable_net, static_net),
-        i=i,
-        b=b,
-        oi=oi,
-    )
+    net = train(net, data_loss, optim, i=i, b=b, oi=oi, max_steps=max_steps)
+    return Solution(net, i=i, b=b, oi=oi)

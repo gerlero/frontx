@@ -1,15 +1,13 @@
-# Example: ExactI (neural fit to a known reference)
+# Neural fit to an exact profile
 
-This example fits the PINN to a synthetic target to verify that the learned
-solution reproduces a known curve.
+For `D(theta) = (1 - log(theta)) / 2`, the exact profile is `theta(o) = exp(-o)`.
+The example fits 100 samples on `0 ≤ o ≤ 20`, prints the maximum absolute
+error at those points, and plots the fitted and exact profiles together.
 
-- **Diffusivity:** `D(theta) = (1 - log(theta)) / 2`  
-- **Domain:** `o ∈ [0, 20]`  
-- **Reference:** `theta_ref(o) = exp(-o)`  
-- **Bounds:** `i = 0`, `b = 1`
+Run the hp-VPINN with the examples extra installed.
 
-## How to run
-
-From the command line:
 ```bash
-python -m frontx.examples.exacti
+python -m frontx.examples.neural.exact --method hp-vpinn
+```
+
+Omit `--method` to fit the same data with collocation.

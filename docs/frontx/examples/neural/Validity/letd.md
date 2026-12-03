@@ -1,15 +1,15 @@
-# Example: LETd fit and validation
+# Fit LETd to experimental imbibition data
 
-This example calibrates the empirical **LETd** diffusivity against experimental
-data using the neural PINN, and validates the result with the forward solver.
+Fit a neural profile and the LETd diffusivity parameters together, weighting
+the measurements by their reported uncertainties. The example then passes the
+fitted diffusivity to `frontx.solve`, plots both profiles against the data,
+and prints the reduced chi-squared for each. The forward result shows how
+well the inferred diffusivity reproduces the measurements on its own.
 
-- **Model:** `frontx.models.LETd` with trainable `Param`s  
-- **Fit:** `frontx.neural.fit(D, o, theta, i=theta_i, b=theta_b, sigma=std)`  
-- **Validation:** `frontx.solve(D=sol.D, i=theta_i, b=theta_b)`  
-- **Metrics:** Reduced chi-squared reported for both predictions
+Run the hp-VPINN with the examples extra installed.
 
-## How to run
-
-From the command line:
 ```bash
-python -m frontx.examples.letd
+python -m frontx.examples.neural.validity.letd --method hp-vpinn
+```
+
+Omit `--method` to fit the same data with collocation.
