@@ -8,6 +8,8 @@ whose exact solution is:
 We check that the neural fit reproduces the reference curve.
 """
 
+from typing import Literal
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,7 +21,8 @@ import frontx.neural
 jax.config.update("jax_enable_x64", True)
 
 
-def test_exact() -> None:
+@pytest.mark.parametrize("method", ["collocation", "hp-vpinn"])
+def test_exact(method: Literal["collocation", "hp-vpinn"]) -> None:
     """The neural fit reproduces the exact exp(-o) solution within tolerance."""
 
     def D(
@@ -32,6 +35,6 @@ def test_exact() -> None:
     o = np.linspace(0, 20, 100)
     ref = np.exp(-o)
 
-    sol = frontx.neural.fit(D, o, ref, i=0, b=1)
+    sol = frontx.neural.fit(D, o, ref, i=0, b=1, method=method)
 
     assert sol(o) == pytest.approx(ref, abs=1e-3)

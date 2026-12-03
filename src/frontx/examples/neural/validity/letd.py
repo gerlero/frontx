@@ -10,8 +10,11 @@ shows raw measurements with standard deviation, the neural fit, and the
 forward-solver check.
 
 Run from CLI:
-    python -m frontx.examples.letd
+    python -m frontx.examples.neural.validity.letd --method hp-vpinn
 """
+
+import argparse
+from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -22,7 +25,7 @@ from frontx.examples.data.validity import o, std, theta, theta_b, theta_i, theta
 from frontx.models import LETd
 
 
-def run() -> None:
+def run(method: Literal["collocation", "hp-vpinn"] = "collocation") -> None:
     """Fit LETd to data and plot neural vs. forward solution.
 
     Steps:
@@ -35,8 +38,7 @@ def run() -> None:
     Returns:
       None. Displays a Matplotlib figure.
     """
-    # Scatter of experimental data
-    plt.scatter(o, theta, label="Experimental", color="gray")
+    plt.errorbar(o, theta, yerr=std, fmt=".", label="Experimental", color="gray")
 
     # LETd model with trainable parameters and bounds
     D = LETd(
@@ -55,6 +57,7 @@ def run() -> None:
         i=theta_i,
         b=theta_b,
         sigma=std,
+        method=method,
     )
 
     # Goodness of fit (reduced chi-squared)
@@ -65,7 +68,7 @@ def run() -> None:
     o_display = np.linspace(0, o[-1] * 1.05, 1_000)
 
     # Plot neural fit
-    plt.plot(o_display, sol(o=o_display), label="frontx.neural", color="red")
+    plt.plot(o_display, sol(o=o_display), label=method, color="red")
 
     # Forward-solver validation with fitted D
     sol2 = frontx.solve(
@@ -87,4 +90,8 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description="Fit LETd to experimental data.")
+    parser.add_argument(
+        "--method", choices=("collocation", "hp-vpinn"), default="collocation"
+    )
+    run(parser.parse_args().method)
