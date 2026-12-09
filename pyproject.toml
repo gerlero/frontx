@@ -49,7 +49,7 @@ examples = ["frontx[examples]"]
 lint = ["ruff>=0.16.5,<0.18"]
 typing = [
     {include-group = "examples"},
-    "ty>=0.0.77,<1.2"
+    "ty>=1,<2"
 ]
 test = [
     "fronts>=1.2.12,<2",
